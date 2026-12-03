@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""远端只读探针：读取 SSH 服务器上 Codex / Claude Code 的会话记录，输出一行 JSON。
+"""远端只读探针：读取 SSH 服务器上 Codex / Claude Code 的会话记录，输出 JSON。
 
-由本地 collector 用 `ssh <host> 'python3 - <host> <window> <max>' < ssh_remote.py`
-送入执行（脚本从 stdin 读，参数从命令行来）；远端不落任何文件。也可以在本机
-`./ssh_remote.py <标签> [窗口秒数] [最多条数]` 直接跑一遍做自检。
+本地 collector 对每台服务器只建一条专用的 ssh 长连接（见 collector.py 的 RemoteHost）：
+连上后经 stdin 送入本脚本（先一行字节数，再脚本本身），以 `--serve` 常驻，之后每收到一行
+`poll` 回一行 JSON；连接断开或 collector 退出时 stdin 结束，进程随之退出。远端不落任何文件。
+也可以在本机 `./ssh_remote.py <标签> [窗口秒数] [最多条数]` 直接跑一遍做自检。
 
 只读约束：不写、不建、不删远端文件，不执行 shell 启动脚本，不读 auth.json /
 settings.json / .claude.json 等凭据，也不输出转写正文，只给标题、提问预览
@@ -22,7 +23,8 @@ WINDOW = 24 * 3600
 STALE = 30 * 60
 # 这些 stop_reason 说明这一轮是异常结束的，不是正常完成。
 FAILED_REASONS = {'refusal', 'max_tokens', 'model_context_window_exceeded'}
-API_ERROR = re.compile(r'\bAPI\s+Error\b', re.I)
+# Claude Code 自己写的错误提示以 "API Error: …" 开头；只认开头，正文里提到 API Error 的正常回答不算。
+API_ERROR = re.compile(r'\s*API\s+Error\b', re.I)      # 用 .match
 RECORD_FRESH = 5 * 60        # 注册表 5 分钟内被写过，说明这个进程还活着
 TITLE_LIMIT = 50
 PROMPT_LIMIT = 120
@@ -35,6 +37,7 @@ WRAPPER_BLOCK = re.compile(r'<(system-reminder|environment_context|INSTRUCTIONS|
 LONG_PATH = re.compile(r'(?<![\w.])(?:~|/)(?:[^\s/]+/){2,}([^\s/]+/?)')
 SECRET = re.compile(r'\bsk-[A-Za-z0-9_-]{12,}')
 INTERRUPT_MARKERS = ('[Request interrupted by user', '[Request cancelled by user', '[Request aborted')
+NO_RESPONSE = 'No response requested.'      # Claude Code 被停止后自己写的 assistant 行
 CLAUDE_RUNNING = ('busy', 'working', 'running', 'compacting', 'starting')
 CLAUDE_WAITING = ('permission', 'waiting', 'blocked')
 USER_NOISE_PREFIXES = ('<', '# AGENTS.md', '# CLAUDE.md', 'Caveat:', 'This session is being continued',
@@ -355,6 +358,59 @@ def record_goal_update(info, data, ts):
     return objective
 
 
+# Codex 改目标状态（最常见的是做完后 update_goal 标 complete）只通过工具调用，
+# rollout 里没有对应的 thread_goal_updated；目标库里做完的目标也可能已被删掉。
+# 不读工具的返回结果，面板会一直显示「等待 Codex 继续执行目标」。
+GOAL_TOOLS = ('update_goal', 'get_goal', 'create_goal')
+GOAL_TOOL_CALL = re.compile(r'\btools\.(?:update|get|create)_goal\s*\(')
+
+
+def _goal_result(text, depth=0):
+    """The {"goal": …} object in a tool's output text (desktop: after a
+    "Script completed" header; CLI: possibly wrapped as {"content": "…"})."""
+    start = text.find('{"goal"')
+    try:
+        if start >= 0:
+            return json.JSONDecoder().raw_decode(text[start:])[0]
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(data, dict) and isinstance(data.get('content'), str) and depth < 2:
+        return _goal_result(data['content'], depth + 1)
+    return data
+
+
+def record_goal_tool(info, row, ts):
+    """A goal tool's result carries the goal as stored, status included."""
+    if row.get('type') != 'response_item':
+        return ''
+    p = row.get('payload') or {}
+    kind, call = p.get('type'), p.get('call_id')
+    if not call:
+        return ''
+    calls = info.setdefault('goal_calls', set())
+    if kind in ('function_call', 'custom_tool_call'):
+        if p.get('name') in GOAL_TOOLS or GOAL_TOOL_CALL.search(str(p.get('input') or '')):
+            calls.add(call)
+        return ''
+    if kind not in ('function_call_output', 'custom_tool_call_output') or call not in calls:
+        return ''
+    calls.discard(call)
+    output = p.get('output')
+    if isinstance(output, list):
+        output = '\n'.join(str(x.get('text', '')) for x in output if isinstance(x, dict))
+    elif isinstance(output, dict):
+        output = output.get('content', output)
+        if not isinstance(output, str):
+            output = json.dumps(output, ensure_ascii=False)
+    data = _goal_result(str(output or ''))
+    goal = data.get('goal') if isinstance(data, dict) else None
+    thread = goal.get('threadId') if isinstance(goal, dict) else None
+    if not isinstance(goal, dict) or not goal.get('status') or (thread and info.get('id') and thread != info['id']):
+        return ''
+    return record_goal_update(info, goal, ts)
+
+
 def codex_goal_turns(info, stored):
     """Project Goal checkpoints into a task. Leave ordinary turns intact."""
     turns = info['turns']
@@ -364,7 +420,10 @@ def codex_goal_turns(info, stored):
     if stored:
         # Rollouts round creation to seconds. The store also captures status
         # changes made between turns, without a corresponding rollout event.
-        snapshots.pop(int(stored['created']), None)
+        # Whichever was updated last wins (the store can lag a goal tool's result).
+        prior = snapshots.pop(int(stored['created']), None)
+        if prior and (prior.get('updated') or 0) > (stored.get('updated') or 0):
+            stored = dict(prior, id=stored.get('id'), created=stored['created'])
         snapshots[stored['created']] = stored
     history = sorted(snapshots.values(), key=lambda g: g['created'], reverse=True)
     result, groups = {}, {}
@@ -393,8 +452,11 @@ def codex_goal_turns(info, stored):
         asks = {k: a for old, _ in group for k, a in old.get('asks', {}).items() if k.startswith('qa:')}
         asks.update(t.get('asks', {}))
         task['asks'] = asks
-        if state == 'complete':
-            task.update(end=goal['updated'] or t['end'], state='success', asks={},
+        if state == 'complete' and not t['end']:
+            # Marked complete mid-turn; Codex is still writing its final report.
+            task['asks'] = {}
+        elif state == 'complete':
+            task.update(end=max(t['end'], goal['updated'] or 0), state='success', asks={},
                         detail=t['detail'] if t['state'] == 'success' else '目标已完成')
         elif t['state'] not in ('error', 'interrupted'):
             if state in ('blocked', 'budget_limited', 'usage_limited'):
@@ -433,6 +495,7 @@ def parse_codex(path):
             source = json.dumps(p.get('thread_source') or p.get('source') or '').lower()
             info['skip'] = bool(p.get('parent_thread_id')) or any(s in source for s in ('subagent', 'sub_agent', 'spawn'))
         codex_question_rows(row, info['turns'], latest)
+        goal = record_goal_tool(info, row, ts) or goal
         if typ == 'response_item':
             # goal 模式下，你设的目标不会写成 UserMessage，只在这里出现。
             p = row.get('payload') or {}
@@ -729,14 +792,27 @@ def claude_tail(rows):
     (end_turn or interrupt) to the next finish. Prompts typed while Claude is
     still working belong to the same exchange: Claude answers them together, so
     they are one task named by the first prompt, with the rest as follow-ups.
+    If Claude works on after an exchange ended without a new prompt (retrying
+    after an API error), the exchange is running again; its result is the one
+    of the message that ended it last, reply text included.
     """
-    last_prompt = last_reply = last_row = 0
-    end_turn = interrupt = failure = 0
-    user_interrupted = False
-    replies = []
+    last_prompt = last_row = interrupt = 0
     current = None                          # exchange in flight: {'prompt', 'start', 'followups', ...}
     done = None                             # last finished exchange
+    ended_by = ''                           # id of the message that finished `done`
     questions = {}                          # tool_use id -> (detail, ts): asked you, not answered yet
+
+    def new_exchange(start, carry=None):
+        # Each exchange keeps its own result, so a new one never shows the
+        # previous one's reply or API error.
+        exchange = {'prompt': '', 'start': start, 'end': 0, 'failure': 0, 'reply': '',
+                    'replies': [], 'interrupt': 0, 'user_interrupted': False}
+        if carry:
+            exchange.update(prompt=carry.get('prompt', ''),
+                            followups=list(carry.get('followups', [])),
+                            followup_count=carry.get('followup_count', 0))
+        return exchange
+
     for row in rows:
         typ = row.get('type')
         if row.get('isSidechain') or row.get('parent_tool_use_id'):
@@ -752,7 +828,7 @@ def claude_tail(rows):
                     # compact the context first, the prompt is queued behind the
                     # compaction and only this attachment carries it. Dropping it left
                     # the panel showing “没找到这一轮的提问” for the whole compaction.
-                    current = {'prompt': '', 'start': ts}
+                    current = new_exchange(ts)
                     last_prompt = max(last_prompt, ts)
                 keep_first_prompt(current, value)
             continue
@@ -776,8 +852,8 @@ def claude_tail(rows):
             text = text_content(content)
             if text.lstrip().startswith(INTERRUPT_MARKERS):
                 interrupt = max(interrupt, ts)
-                user_interrupted = True
                 if current is not None:
+                    current.update(end=ts, interrupt=ts, user_interrupted=True)
                     done, current = current, None
                 continue
             if any(row.get(flag) for flag in CLAUDE_NOISE_FLAGS):
@@ -786,35 +862,66 @@ def claude_tail(rows):
             if value:
                 last_prompt = max(last_prompt, ts)
                 if current is None:
-                    current = {'prompt': '', 'start': ts}
+                    current = new_exchange(ts)
                 keep_first_prompt(current, value)   # later prompts become follow-ups
         else:
+            # Claude Code writes one row per content block (thinking / text /
+            # tool_use) and every row carries the message's final stop_reason.
+            # So the row that ends an exchange is often the thinking block, and
+            # the answer text arrives in the next row of the same message.
+            msg_id = message.get('id') or ''
             reply = one_line(text_content(content), PROMPT_LIMIT)
-            if reply:
-                replies = (replies + [reply])[-3:]
-            last_reply = max(last_reply, ts)
+            reason = message.get('stop_reason')
             # A turn is over whenever the model stopped on its own terms. `tool_use` means it
             # is still working (more calls are coming); every other reason ends the turn,
             # including `refusal`, `max_tokens` and `pause_turn`. Only checking end_turn left
             # refused or truncated turns looking like they were still running.
-            reason = message.get('stop_reason')
-            if reason and reason != 'tool_use':
-                end_turn = max(end_turn, ts)
-                # Claude sometimes writes an API failure with stop_sequence
-                # instead of refusal. The visible error text is authoritative
-                # in that case, while a later user turn can still supersede it.
-                if reason in FAILED_REASONS or API_ERROR.search(reply or ''):
-                    failure = max(failure, ts)
+            ends = bool(reason) and reason != 'tool_use'
+            # Claude sometimes writes an API failure with stop_sequence instead of
+            # refusal; the error notice Claude Code writes then starts with "API Error".
+            failed = ends and (reason in FAILED_REASONS or bool(API_ERROR.match(reply)))
+            if message.get('model') == '<synthetic>' and reply == NO_RESPONSE:
+                # Stop pressed while a tool was running: there is no interrupt
+                # marker, only this notice (collector.py reads it the same way).
+                interrupt = max(interrupt, ts)
                 if current is not None:
-                    done, current = current, None
+                    current.update(end=ts, interrupt=ts, user_interrupted=True)
+                    done, current, ended_by = current, None, msg_id
+                continue
+            target = current
+            if current is None and done is not None:
+                if msg_id and msg_id == ended_by:
+                    target = done           # the rest of the message that ended it
+                elif message.get('model') == '<synthetic>':
+                    # Claude Code's own notice after a stop or refusal, e.g. the
+                    # "API Error: …" line: it reports on the finished exchange.
+                    target = done if failed else None
+                elif not done.get('user_interrupted'):
+                    # Claude carries on without a new prompt: a retry after an API
+                    # error or refusal, or a background task reporting back. It is
+                    # the same task running again; the old error is over.
+                    current = target = new_exchange(done['start'], done)
+            if target is None:
+                continue
+            if reply:
+                target['reply'] = reply
+                target['replies'] = (target['replies'] + [reply])[-3:]
+            if ends:
+                target['end'] = max(target['end'], ts)
+                if failed:
+                    target['failure'] = ts
+                if target is current:
+                    done, current, ended_by = current, None, msg_id
     shown = current or done or {}
     return {'prompt': shown.get('prompt', ''), 'start': shown.get('start', 0),
             'followups': shown.get('followups', []), 'followup_count': shown.get('followup_count', 0),
-            'prompt_at': last_prompt, 'reply': (replies or [''])[-1],
-            'replies': replies, 'reply_at': last_reply, 'end': end_turn,
-            'interrupt': interrupt, 'failure': failure,
-            'user_interrupted': user_interrupted,
-            'last': max(last_prompt, last_reply, last_row),
+            'prompt_at': last_prompt, 'reply': shown.get('reply', ''),
+            'replies': shown.get('replies', []), 'end': shown.get('end', 0),
+            # Keep the latest stop marker across exchanges for the idle-registry
+            # guard, while terminal/error fields stay bound to the shown exchange.
+            'interrupt': interrupt, 'failure': shown.get('failure', 0),
+            'user_interrupted': shown.get('user_interrupted', False),
+            'last': max(last_prompt, last_row),
             'question': max(questions.values(), key=lambda q: q[1]) if questions else None}
 
 
@@ -953,7 +1060,10 @@ def collect_claude(home, now, window, host):
                 state, detail, end = 'error', tail['reply'] or '推理被中断（模型拒绝或超出长度）', tail['failure']
             else:
                 state, detail, end = 'success', tail['reply'] or '已完成', tail['end']
-        elif rec and rec['status'] == 'idle':
+        elif rec and rec['status'] == 'idle' and tail['start']:
+            # Only an exchange that really ran can have finished. A session you have
+            # just opened is idle too, and its transcript holds only startup rows (or a
+            # local command such as /model): that is not a task, so nothing to show.
             state, detail, end = 'success', tail['reply'] or '已完成', max(tail['last'], rec.get('statusAt') or 0)
         elif not tail['prompt']:
             continue            # nothing identifiable in this tail
@@ -1014,10 +1124,36 @@ def collect(host, now=None, window=WINDOW, home=None, max_items=40):
     return out
 
 
+def serve(host, window, max_items, stdin=None, stdout=None):
+    """Long-lived mode (`--serve`): one JSON line per `poll` line on stdin, until stdin closes.
+
+    The collector keeps ONE ssh connection per server open and asks over it every few seconds,
+    instead of logging in again each time (frequent logins get the key disabled by ops). When
+    the connection or the collector goes away, stdin reaches EOF and this process ends.
+    """
+    stdin = stdin or sys.stdin.buffer
+    stdout = stdout or sys.stdout
+    while True:
+        line = stdin.readline()
+        if not line:
+            return 0
+        if line.strip() != b'poll':
+            continue
+        try:
+            data = collect(host, window=window, max_items=max_items)
+        except Exception as exc:          # one bad poll must not end the connection
+            data = {'host': host, 'error': type(exc).__name__}
+        stdout.write(json.dumps(data, ensure_ascii=False, sort_keys=True) + '\n')
+        stdout.flush()
+
+
 def main(argv):
-    host = argv[1] if len(argv) > 1 else 'remote'
-    window = float(argv[2]) if len(argv) > 2 else WINDOW
-    max_items = int(argv[3]) if len(argv) > 3 else 40
+    args = [a for a in argv[1:] if a != '--serve']
+    host = args[0] if args else 'remote'
+    window = float(args[1]) if len(args) > 1 else WINDOW
+    max_items = int(args[2]) if len(args) > 2 else 40
+    if '--serve' in argv:
+        return serve(host, window, max_items)
     data = collect(host, window=window, max_items=max_items)
     sys.stdout.write(json.dumps(data, ensure_ascii=False, sort_keys=True) + '\n')
     return 0

@@ -7,6 +7,7 @@ DeepSeek Harness：session.v4.jsonl.zstd 中的 turn/start、turn/end
 远程服务器：由 ssh_remote.py 在远端只读汇总，本机只收一行 JSON（见 RemoteHost）
 """
 import argparse
+import collections
 import io
 import json
 import logging
@@ -14,6 +15,7 @@ from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import re
+import select
 import subprocess
 import sys
 import threading
@@ -21,7 +23,7 @@ import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ssh_remote import codex_goal_turns, read_codex_goals, record_goal_update
+from ssh_remote import codex_goal_turns, read_codex_goals, record_goal_tool, record_goal_update
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'vendor'))
 try:
@@ -418,6 +420,7 @@ def parse_codex(path):
                 source = json.dumps(p.get('thread_source') or p.get('source') or '').lower()
                 info['skip'] = bool(p.get('parent_thread_id')) or any(s in source for s in ('subagent', 'sub_agent', 'spawn'))
             codex_question_rows(row, info['turns'], latest)
+            goal = record_goal_tool(info, row, ts) or goal
             if row.get('type') == 'response_item':
                 # goal 模式下，你设的目标不会写成 UserMessage，只在这里出现。
                 if p.get('type') == 'message' and p.get('role') == 'user':
@@ -1169,12 +1172,25 @@ def local_roots(config, base=None):
 # 采集循环从不等 SSH（一次往返可能要几秒）；连不上时冻结上次结果并标出原因。
 
 SSH_BIN = '/usr/bin/ssh'   # 系统自带，不依赖 Command Line Tools
-SSH_BATCH = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ServerAliveInterval=10',
-             '-o', 'ServerAliveCountMax=2', '-o', 'LogLevel=ERROR', '-o', 'StrictHostKeyChecking=yes']
+# 每台服务器一条桌宠专用的长连接（2026-12-02）：以前每 10 秒新登录一次，运维那边会把它当异常、
+# 自动禁掉密钥。连接不复用、也不让别人复用：ControlMaster=no + ControlPath=none，哪怕 ssh config
+# 里给这台机器开了 ControlMaster（VS Code 常这么配），桌宠也既不搭它的连接、也不建共享的主连接；
+# 再清掉 config 里的端口转发、代理转发和 RemoteCommand，免得和 VS Code 那条抢端口。
+SSH_BATCH = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
+             '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3', '-o', 'TCPKeepAlive=yes',
+             '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+             '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no',
+             '-o', 'RemoteCommand=none', '-o', 'LogLevel=ERROR', '-o', 'StrictHostKeyChecking=yes']
+# 远端先读一行字节数、再读这么多字节的脚本并执行（脚本不落盘），之后常驻、一问一答。
+REMOTE_BOOT = 'import sys;b=sys.stdin.buffer;exec(b.read(int(b.readline())))'
 REMOTE_WINDOW = WINDOW
 REMOTE_MAX_ITEMS = 40
-HOST_POLL = 10.0          # 每台机器最多 10 秒拉一次
-HOST_BACKOFF = 60.0       # 连续失败时的最长间隔
+HOST_POLL = 10.0          # 连着的时候，每台机器 10 秒问一次（走同一条连接，不重新登录）
+REPLY_TIMEOUT = 45.0      # 一问等多久；超时就断开这条连接，按下面的退避重连
+RECONNECT_MIN = 30.0      # 断线后第一次重连前等这么久
+RECONNECT_MAX = 600.0     # 一直连不上：最多 10 分钟试一次；认证失败直接等这么久（再试多半也是失败）
+HOST_BACKOFF = RECONNECT_MAX
+STABLE_LINK = 600.0       # 一条连接撑过 10 分钟才算稳定，之前断过几次的退避才清零
 
 
 def short_label(text):
@@ -1201,15 +1217,28 @@ def remote_script():
     return Path(__file__).resolve().parent/'ssh_remote.py'
 
 
+class LinkLost(RuntimeError):
+    """The ssh connection is gone (or never came up): reconnect later, with backoff."""
+
+    def __init__(self, hint, auth=False):
+        super().__init__(hint)
+        self.auth = auth          # authentication refused: retrying soon only adds failed logins
+
+
 class RemoteHost:
-    """One SSH server: periodic, bounded, read-only probe in its own thread."""
+    """One SSH server: a dedicated long-lived ssh connection, polled in its own thread.
+
+    The connection is opened once and reused for every poll (one `poll` line out, one JSON
+    line back), so the server sees a single login, not one every 10 seconds. It is only
+    re-opened after it broke, with a growing pause in between.
+    """
 
     def __init__(self, host, script=None, runner=None):
         self.id = host['id']
         self.alias = host['alias']
         self.label = host.get('label') or short_label(self.id)
         self.script = Path(script) if script else remote_script()
-        self.runner = runner or self.ssh
+        self.runner = runner or self.request
         self.items = []
         self.status = 'pending'
         self.hint = ''
@@ -1221,23 +1250,129 @@ class RemoteHost:
         self.lock = threading.Lock()
         self.thread = None
         self.stop = threading.Event()
+        self.proc = None          # the ssh process of the open connection
+        self.connects = 0         # how many times this host has logged in (for logs and tests)
+        self._out = bytearray()
+        self._err = collections.deque(maxlen=40)
+        self._lost_auth = False
+        self.drops = 0            # connections lost in a row; reset once one has stayed up a while
+        self.connected_at = 0.0
 
-    def ssh(self):
-        payload = self.script.read_bytes()
-        # 参数顺序与 ssh_remote.py 的 main() 一致：<host-id> <window> <max-items>。
+    # ---- the connection -------------------------------------------------------------
+
+    def command(self):
+        # 参数顺序与 ssh_remote.py 的 main() 一致：<host-id> <window> <max-items> --serve。
         host_id = self.id if re.fullmatch(r'[A-Za-z0-9_.:@%+-]{1,24}', self.id) else 'remote'
-        # 脚本走 stdin（不落远端磁盘），参数走 ssh 命令行。
-        proc = subprocess.run(
-            [SSH_BIN] + SSH_BATCH + [self.alias, 'python3 - %s %d %d' % (host_id, REMOTE_WINDOW, REMOTE_MAX_ITEMS)],
-            input=payload, capture_output=True, timeout=45)
-        if proc.returncode != 0:
-            raise RuntimeError(self.error_hint(proc))
-        return proc.stdout
+        remote = "python3 -u -c '%s' %s %d %d --serve" % (REMOTE_BOOT, host_id, REMOTE_WINDOW, REMOTE_MAX_ITEMS)
+        return [SSH_BIN] + SSH_BATCH + [self.alias, remote]
+
+    def connect(self):
+        payload = self.script.read_bytes()
+        self.connects += 1
+        self.connected_at = time.time()
+        self._out, self._err = bytearray(), collections.deque(maxlen=40)
+        try:
+            self.proc = subprocess.Popen(self.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, bufsize=0, start_new_session=True)
+        except OSError as exc:
+            self.proc = None
+            raise LinkLost('无法启动 ssh（%s）' % type(exc).__name__) from exc
+        err = self.proc.stderr
+        lines = self._err
+        def drain():                    # keep ssh's stderr flowing; remember the last lines for hints
+            for line in iter(err.readline, b''):
+                lines.append(line)
+            err.close()
+        threading.Thread(target=drain, name='ssh-err-'+self.id, daemon=True).start()
+        # 脚本走 stdin、不落远端磁盘：先一行字节数，再脚本本身。
+        self._send(b'%d\n' % len(payload) + payload)
+
+    def disconnect(self):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            proc.stdin.close()          # the remote loop sees EOF and exits on its own
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+
+    def _send(self, data):
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            raise self._lost()
+
+    def _read_line(self, timeout):
+        fd = self.proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        while b'\n' not in self._out:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired('ssh', timeout)
+            ready, _, _ = select.select([fd], [], [], left)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 1 << 16)
+            except OSError:
+                chunk = b''
+            if not chunk:
+                raise self._lost()
+            self._out += chunk
+            if len(self._out) > 16 << 20:
+                raise self._lost('服务器返回的数据过大')
+        line, _, rest = bytes(self._out).partition(b'\n')
+        self._out = bytearray(rest)
+        return line
+
+    def _lost(self, hint=''):
+        """The connection broke: why, from ssh's exit status and its last stderr lines."""
+        code = None
+        if self.proc is not None:
+            try:
+                code = self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(0.05)            # let the stderr reader catch the last line
+        text = b''.join(self._err)
+        hint = hint or self.error_hint(text, code)
+        return LinkLost(hint, auth='认证失败' in hint)
+
+    def request(self):
+        """One poll over the open connection; opens it first if needed."""
+        proc = self.proc
+        if proc is not None and proc.poll() is not None:
+            # It dropped since the last poll. Do not log in again right away: report it, and the
+            # backoff in tick() decides when to reconnect.
+            lost = self._lost()
+            self.disconnect()
+            raise lost
+        if proc is None:
+            self.connect()
+        self._send(b'poll\n')
+        try:
+            return self._read_line(REPLY_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.disconnect()           # a connection that stopped answering is not reused
+            raise
 
     @staticmethod
-    def error_hint(proc):
+    def error_hint(stderr, returncode=None):
         """Turn ssh's stderr into one short line. Never echoes the command or env."""
-        text = (proc.stderr or b'').decode('utf-8', 'replace')
+        text = (stderr or b'').decode('utf-8', 'replace')
         lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith('**')]
         for line in lines:
             if 'Permission denied' in line:
@@ -1248,11 +1383,16 @@ class RemoteHost:
                 return '服务器上找不到 python3，无法读取会话记录'
             if 'Connection refused' in line:
                 return '服务器拒绝连接（端口未开放）'
-        if proc.returncode == 255:
+        if returncode == 255:
             return 'SSH 连接失败'
-        return '服务器返回错误（%s）' % (lines[-1][:80] if lines else 'exit %d' % proc.returncode)
+        if not lines and returncode in (None, 0):
+            return 'SSH 连接已断开'
+        return '服务器返回错误（%s）' % (lines[-1][:80] if lines else 'exit %d' % returncode)
+
+    # ---- polling ---------------------------------------------------------------------
 
     def poll(self):
+        self._lost_auth = False
         try:
             raw = self.runner()
             data = json.loads(raw.decode('utf-8', 'replace').strip().splitlines()[-1])
@@ -1260,6 +1400,11 @@ class RemoteHost:
                 raise ValueError('bad payload')
         except subprocess.TimeoutExpired:
             return self.record_failure('连接超时，服务器可能繁忙或网络不可达')
+        except LinkLost as exc:
+            self.disconnect()
+            self._lost_auth = exc.auth
+            self.drops += 1
+            return self.record_failure(str(exc))
         except (OSError, ValueError, RuntimeError, IndexError) as exc:
             return self.record_failure(str(exc) if isinstance(exc, RuntimeError) else '暂时无法读取远端会话')
         with self.lock:
@@ -1272,9 +1417,13 @@ class RemoteHost:
             self.live = int(((data.get('agents') or {}).get('claude') or {}).get('live') or 0)
             self.fetched = time.time()
             self.failures = 0
+            if self.proc is not None and self.fetched - self.connected_at >= STABLE_LINK:
+                self.drops = 0
         return True
 
     def record_failure(self, reason):
+        if self.stop.is_set():          # shutting down / host removed: the broken link is ours
+            return False
         with self.lock:
             self.failures += 1
             self.status = 'offline' if not self.items else 'stale'
@@ -1318,7 +1467,15 @@ class RemoteHost:
         if now < self.nextAt:
             return
         ok = self.poll()
-        delay = HOST_POLL if ok else min(HOST_BACKOFF, HOST_POLL * (2 ** max(0, self.failures - 1)))
+        if ok:
+            delay = HOST_POLL           # same connection, no new login
+        elif self._lost_auth:
+            delay = RECONNECT_MAX       # the key was refused: hammering it only makes things worse
+        else:
+            # A link that keeps dropping right after it came up backs off too, not only one that
+            # cannot connect at all: count both.
+            tries = max(self.failures, self.drops)
+            delay = min(RECONNECT_MAX, RECONNECT_MIN * (2 ** max(0, tries - 1)))
         self.nextAt = now + delay
 
     def start(self):
@@ -1337,7 +1494,22 @@ class RemoteHost:
         return self
 
     def close(self):
+        """Stop polling and end the connection (the remote probe exits with it)."""
         self.stop.set()
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for pipe in (proc.stdin, proc.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError):
+                pass
 
 
 def make_hosts(config=None, base=None, script=None, runner=None):
@@ -1567,21 +1739,22 @@ def _config_mtime(state_dir):
 def _rebuild_hosts(hosts, config, args):
     """Apply a changed config to the running host threads without dropping their state."""
     old = {h.id: h for h in hosts}
-    for host in hosts:
-        host.close()
-    if args.no_ssh:
-        return []
-    wanted = make_hosts(config)
-    result = []
+    wanted = [] if args.no_ssh else make_hosts(config)
+    result, kept = [], set()
     for host in wanted:
         previous = old.get(host.id)
         if previous is not None and previous.alias == host.alias:
-            # 同一台机器只是改了显示名或顺序：沿用原来的线程，保留上次读到的数据。
+            # 同一台机器只是改了显示名或顺序：沿用原来的线程和那条长连接，保留上次读到的数据，
+            # 不重新登录。
             previous.label = host.label
             previous.script = host.script
             result.append(previous)
+            kept.add(id(previous))
         else:
             result.append(host.start())
+    for host in hosts:
+        if id(host) not in kept:
+            host.close()                # removed, or its address changed: drop its connection
     return result
 
 
@@ -1595,6 +1768,7 @@ def check_ssh(hosts, stream=None):
     for host in hosts:
         started = time.time()
         ok = host.poll()
+        host.close()
         snap = host.snapshot()
         elapsed = time.time()-started
         if not ok:

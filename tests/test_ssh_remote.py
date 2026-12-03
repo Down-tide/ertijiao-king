@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import types
@@ -183,6 +184,26 @@ class ProbeChecks(unittest.TestCase):
         items = self.collect()['items']
         self.assertEqual((len(items), items[0]['prompt'], items[0]['state']), (1, '持续修复桌宠', 'running'))
 
+    def test_codex_goal_completed_by_tool_call_is_done(self):
+        """Codex 用 update_goal 标完成时 rollout 没有 thread_goal_updated，只有工具的返回结果。"""
+        created = int(self.now) - 300
+        goal = {'threadId': 't-goal4', 'objective': '把预览修好', 'createdAt': created}
+        self.codex_session('t-goal4', [
+            self.event('thread_goal_updated', self.iso(300), goal=dict(goal, status='active', updatedAt=created)),
+            self.event('task_started', self.iso(299), turn_id='g1', started_at=self.now-299,
+                       turn_attribution={'turn_trigger': 'goal'}),
+            {'timestamp': self.iso(200), 'type': 'response_item',
+             'payload': {'type': 'function_call', 'call_id': 'c1', 'name': 'update_goal',
+                         'arguments': '{"status":"complete"}'}},
+            {'timestamp': self.iso(199), 'type': 'response_item',
+             'payload': {'type': 'function_call_output', 'call_id': 'c1', 'output': json.dumps(
+                 {'content': json.dumps({'goal': dict(goal, status='complete', updatedAt=int(self.now)-199)})})}},
+            self.event('task_complete', self.iso(100), turn_id='g1', completed_at=self.now-100,
+                       last_agent_message='修好了'),
+        ])
+        items = self.collect()['items']
+        self.assertEqual([(i['state'], i['prompt'], i['detail']) for i in items], [('success', '把预览修好', '修好了')])
+
     def test_claude_refusal_is_an_error_not_running(self):
         """Claude 被安全策略拒绝、或超出长度时，这一轮是异常结束，不是还在跑。
 
@@ -240,6 +261,119 @@ class ProbeChecks(unittest.TestCase):
         item = next(i for i in self.collect()['items'] if i['session'] == 's-stop-sequence')
         self.assertEqual(item['state'], 'error')
         self.assertIn('503 scheduler unavailable', item['detail'])
+
+    def test_claude_followup_running_does_not_inherit_old_api_error(self):
+        """旧回合出错后，新回合仍在执行时不能继续显示旧错误。"""
+        rows = [
+            self.user('先执行一次', 60, sid='s-followup-error'),
+            self.assistant('API Error: upstream unavailable', 50,
+                            stop='stop_sequence', sid='s-followup-error'),
+            self.user('继续完成任务', 10, sid='s-followup-error'),
+            self.assistant('正在继续处理', 5, stop='tool_use', sid='s-followup-error'),
+        ]
+        self.claude_session('s-followup-error', rows, status='busy')
+        item = next(i for i in self.collect()['items'] if i['session'] == 's-followup-error')
+        self.assertEqual((item['state'], item['prompt']), ('running', '继续完成任务'))
+        tail = probe.claude_tail(rows)
+        self.assertNotIn('API Error', '\n'.join(tail['replies']))
+
+    def test_claude_retry_after_api_error_is_a_new_generation(self):
+        """Claude 可能直接重试，不再写一条新的用户消息。"""
+        rows = [
+            self.user('继续处理', 60, sid='s-retry-error'),
+            self.assistant('API Error: scheduler unavailable', 50,
+                            stop='refusal', sid='s-retry-error'),
+            self.assistant('重新执行中', 10, stop='tool_use', sid='s-retry-error'),
+        ]
+        self.claude_session('s-retry-error', rows, status='busy')
+        item = next(i for i in self.collect()['items'] if i['session'] == 's-retry-error')
+        self.assertEqual((item['state'], item['prompt']), ('running', '继续处理'))
+        rows.append(self.assistant('处理完成', 5, stop='end_turn', sid='s-retry-error'))
+        self.claude_session('s-retry-error', rows, status='waiting')
+        item = next(i for i in self.collect()['items'] if i['session'] == 's-retry-error')
+        self.assertEqual((item['state'], item['detail']), ('success', '处理完成'))
+
+    def message_rows(self, msg_id, ago, stop, *blocks, sid='s-1', model='claude-opus-5'):
+        """现在的 Claude Code 把一条消息拆成每个内容块一行，每行都带这条消息最终的 stop_reason。"""
+        rows = []
+        for i, block in enumerate(blocks):
+            part = ({'type': 'thinking', 'thinking': ''} if block is None else
+                    {'type': 'tool_use', 'id': '%s-%d' % (msg_id, i), 'name': 'Bash', 'input': {}} if block == 'TOOL' else
+                    {'type': 'text', 'text': block})
+            rows.append({'type': 'assistant', 'isSidechain': False, 'sessionId': sid,
+                         'timestamp': self.iso(ago - i * 0.01),
+                         'message': {'id': msg_id, 'model': model, 'role': 'assistant',
+                                     'stop_reason': stop, 'content': [part]}})
+        return rows
+
+    def test_claude_reply_comes_from_the_text_row_after_thinking(self):
+        """回复预览丢失的根因：结束本轮的是思考块那一行，正文在同一条消息的下一行。"""
+        rows = [self.user('比较这四个模型', 300)] + \
+            self.message_rows('m1', 200, 'end_turn', None, '四个模型都跑完了，qwen 最准。')
+        self.claude_session('s-1', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail']), ('success', '四个模型都跑完了，qwen 最准。'))
+
+    def test_claude_safeguard_refusal_then_auto_continue_then_answer(self):
+        """17 上的真实顺序：被安全分类器拦下 → Claude Code 自己写 API Error → 不等新消息接着干 → 答完。"""
+        notice = "API Error: Opus 5.5's safeguards flagged this message"
+        rows = [self.user('继续完成任务', 600, sid='s-g')] + \
+            self.message_rows('m1', 500, 'refusal', None, '先确认后台任务。', 'TOOL', sid='s-g') + \
+            self.message_rows('m2', 499, 'refusal', notice, sid='s-g', model='<synthetic>')
+        self.claude_session('s-g', rows, status='waiting')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail']), ('error', notice))
+
+        rows += self.message_rows('m3', 400, 'tool_use', None, '接着查状态。', 'TOOL', sid='s-g')
+        self.claude_session('s-g', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt']), ('running', '继续完成任务'))
+        self.assertAlmostEqual(item['start'], self.now - 600, delta=1)
+
+        rows += self.message_rows('m4', 100, 'end_turn', None, '19/20 成功，方案成立。', sid='s-g')
+        self.claude_session('s-g', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail']), ('success', '19/20 成功，方案成立。'))
+
+    def test_claude_answer_mentioning_api_error_is_not_an_error(self):
+        rows = [self.user('之前那个报错是什么意思', 60),
+                self.assistant('API Error: 503 是网关暂时不可用', 50, stop='end_turn'),
+                self.user('那现在呢', 40),
+                self.assistant('刚才的 API Error 已经解决了，任务跑完了', 30, stop='end_turn')]
+        self.claude_session('s-1', rows)
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail']), ('success', '刚才的 API Error 已经解决了，任务跑完了'))
+
+    def test_claude_stop_during_tool_use_is_hidden(self):
+        """工具执行中按停止：转录里没有中断标记，只有 Claude Code 写的 “No response requested.”。"""
+        rows = [self.user('跑一下全量', 300)] + self.message_rows('m1', 200, 'tool_use', '开始跑。', 'TOOL') + \
+            self.message_rows('m2', 100, 'stop_sequence', 'No response requested.', model='<synthetic>')
+        self.claude_session('s-1', rows, status='idle')
+        self.assertEqual(self.collect()['items'], [])
+        rows.append(self.user('换个参数再跑', 50))
+        self.claude_session('s-1', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt']), ('running', '换个参数再跑'))
+
+    def test_claude_just_opened_session_is_not_a_finished_task(self):
+        """在服务器上刚打开 Claude：转写里只有启动时写的几行（或切了一下 /model），注册表是 idle。
+
+        以前面板会多出一条「已完成」，提问一栏是「没找到这一轮的提问」。
+        """
+        startup = [{'type': 'file-history-snapshot', 'messageId': 'x', 'snapshot': {}},
+                   dict(self.user('Caveat: The messages below were generated by the user while running local '
+                                  'commands.', 20), isMeta=True)]
+        model = [self.user('<command-name>/model</command-name>\n<command-message>model</command-message>\n'
+                           '<command-args></command-args>', 10),
+                 self.user('<local-command-stdout>Set model to Opus</local-command-stdout>', 10)]
+        for rows in (startup, startup + model):
+            self.claude_session('s-1', rows, status='idle')
+            self.assertEqual(self.collect()['items'], [])
+        # 发出第一个问题后照常显示
+        rows = startup + model + [self.user('看下日志', 5), self.assistant('日志正常', 2, stop='end_turn')]
+        self.claude_session('s-1', rows, status='idle')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt'], item['detail']), ('success', '看下日志', '日志正常'))
 
     def test_claude_max_tokens_also_ends_the_turn(self):
         """被截断（max_tokens）同样是这一轮结束了，不能一直显示运行中。"""
@@ -802,21 +936,12 @@ class RemoteCollectorChecks(unittest.TestCase):
             self.assertEqual((snap['status'], snap['items']), ('offline', []))
 
     def test_remote_window_and_limit_reach_the_probe(self):
-        seen = {}
-        class Proc:
-            returncode = 0
-            stdout = b'{"machine":"m","agents":{},"items":[]}'
-            stderr = b''
-        def fake_run(argv, **kwargs):
-            seen['args'] = argv[-1]
-            return Proc()
         host = c.RemoteHost({'id': '1.17', 'alias': 'gpu-box', 'label': '1.17'}, script=self.script)
-        with patch.object(c.subprocess, 'run', side_effect=fake_run):
-            self.assertTrue(host.poll())
-        self.assertTrue(seen['args'].startswith('python3 - '))
-        hostid, window, limit = seen['args'].split()[2:]
-        self.assertEqual((hostid, int(window), int(limit)),
-                         ('1.17', c.REMOTE_WINDOW, c.REMOTE_MAX_ITEMS))
+        remote = host.command()[-1]
+        self.assertTrue(remote.startswith("python3 -u -c '%s' " % c.REMOTE_BOOT))
+        hostid, window, limit, mode = remote.rsplit("' ", 1)[1].split()
+        self.assertEqual((hostid, int(window), int(limit), mode),
+                         ('1.17', c.REMOTE_WINDOW, c.REMOTE_MAX_ITEMS, '--serve'))
         self.assertEqual(c.REMOTE_WINDOW, c.WINDOW)
 
     def test_duplicate_and_unknown_items_are_dropped(self):
@@ -924,25 +1049,16 @@ class RemoteCollectorChecks(unittest.TestCase):
         self.assertEqual(c.ssh_alias({'alias': 'ok-host'}), 'ok-host')
 
     def test_ssh_command_is_argv_safe_and_read_only(self):
-        captured = {}
-        class Proc:
-            returncode = 0
-            stdout = b'{"machine":"m","agents":{},"items":[]}'
-            stderr = b''
-        def fake_run(argv, **kwargs):
-            captured['argv'] = argv
-            captured['kwargs'] = kwargs
-            return Proc()
-        host = c.RemoteHost({'id': '1.17', 'alias': 'gpu-box', 'label': '1.17'}, script=self.script)
-        with patch.object(c.subprocess, 'run', side_effect=fake_run):
-            self.assertTrue(host.poll())
-        argv = captured['argv']
+        argv = c.RemoteHost({'id': '1.17', 'alias': 'gpu-box', 'label': '1.17'}, script=self.script).command()
         self.assertEqual(argv[0], '/usr/bin/ssh')
-        self.assertIn('BatchMode=yes', argv)
-        self.assertIn('StrictHostKeyChecking=yes', argv)
+        for option in ('BatchMode=yes', 'StrictHostKeyChecking=yes',
+                       # 桌宠自己的一条连接：不搭 VS Code 的共享连接，也不建共享连接给别人用，
+                       # 不带 ssh config 里给这台机器配的端口转发。
+                       'ControlMaster=no', 'ControlPath=none', 'ClearAllForwardings=yes', 'RemoteCommand=none'):
+            self.assertIn(option, argv)
+        self.assertFalse(any(a.startswith('ControlPersist') for a in argv))
         self.assertEqual(argv[-2], 'gpu-box')
-        self.assertEqual(argv[-1], 'python3 - 1.17 %d %d' % (c.REMOTE_WINDOW, c.REMOTE_MAX_ITEMS))
-        self.assertIsNotNone(captured['kwargs']['input'])
+        self.assertNotIn("'", c.REMOTE_BOOT)          # it sits inside single quotes on the remote shell
         # 探针正文里不能出现写文件或凭据路径。
         body = self.script.read_text(encoding='utf-8')
         # 只看代码，不看说明文字（注释里会声明“不读凭据”）。
@@ -952,6 +1068,96 @@ class RemoteCollectorChecks(unittest.TestCase):
         # 只允许只读打开（r / rb / encoding=...），不出现任何写模式。
         modes = [m.group(1) for m in __import__('re').finditer(r"open\([^)]*?([wa]b?)['\"]", code)]
         self.assertEqual([m for m in modes if 'w' in m or 'a' in m], [])
+
+    # ---- 长连接（2026-12-02：以前每 10 秒登录一次，运维会自动禁掉密钥）----------------
+
+    def fake_ssh(self, refuse=False):
+        """顶替 /usr/bin/ssh：在本机以 HOME=<临时目录> 执行远端命令，并记下被启动了几次
+        （= 服务器会看到几次登录）。refuse=True 时像密钥被拒那样直接失败。"""
+        home = self.base/'home'
+        (home/'.claude'/'projects').mkdir(parents=True, exist_ok=True)
+        logins = self.base/'logins'
+        fake = self.base/'ssh'
+        body = ['#!%s' % sys.executable, 'import os, sys',
+                'open(%r, "a").write("login\\n")' % str(logins)]
+        if refuse:
+            body += ['sys.stderr.write("user@gpu-box: Permission denied (publickey).\\n")', 'sys.exit(255)']
+        else:
+            body += ['os.environ["HOME"] = %r' % str(home), 'os.execvp("sh", ["sh", "-c", sys.argv[-1]])']
+        fake.write_text('\n'.join(body) + '\n')
+        fake.chmod(0o755)
+        return fake, logins
+
+    def logins(self, path):
+        return path.read_text().count('login') if path.exists() else 0
+
+    def test_one_long_connection_serves_every_poll(self):
+        fake, logins = self.fake_ssh()
+        with patch.object(c, 'SSH_BIN', str(fake)):
+            host = c.RemoteHost({'id': '1.17', 'alias': 'gpu-box', 'label': '1.17'}, script=self.script)
+            try:
+                for _ in range(3):
+                    self.assertTrue(host.poll(), host.hint)
+                self.assertEqual((self.logins(logins), host.connects), (1, 1))
+                proc = host.proc
+                self.assertIsNone(proc.poll())            # still connected between polls
+            finally:
+                host.close()
+            proc.wait(timeout=10)                         # closing ends ssh, and the probe with it
+        self.assertEqual(host.snapshot()['status'], 'ok')
+
+    def test_dropped_connection_waits_before_logging_in_again(self):
+        fake, logins = self.fake_ssh()
+        with patch.object(c, 'SSH_BIN', str(fake)):
+            host = c.RemoteHost({'id': '1.17', 'alias': 'gpu-box', 'label': '1.17'}, script=self.script)
+            try:
+                now = time.time()
+                host.tick(now)
+                self.assertEqual(host.snapshot()['status'], 'ok')
+                host.proc.kill()
+                host.proc.wait(timeout=10)
+                host.tick(now + c.HOST_POLL)              # notices the drop; does not log in again yet
+                self.assertEqual((host.snapshot()['status'], self.logins(logins)), ('offline', 1))   # no tasks to keep
+                self.assertGreaterEqual(host.nextAt, now + c.HOST_POLL + c.RECONNECT_MIN)
+                host.tick(host.nextAt - 1)                # still inside the pause
+                self.assertEqual(self.logins(logins), 1)
+                host.tick(host.nextAt)                    # then one new connection
+                self.assertEqual((host.snapshot()['status'], self.logins(logins)), ('ok', 2))
+            finally:
+                host.close()
+
+    def test_refused_key_is_not_retried_soon(self):
+        fake, logins = self.fake_ssh(refuse=True)
+        with patch.object(c, 'SSH_BIN', str(fake)):
+            host = c.RemoteHost({'id': '1.17', 'alias': 'gpu-box', 'label': '1.17'}, script=self.script)
+            now = time.time()
+            host.tick(now)
+            host.close()
+        snap = host.snapshot()
+        self.assertEqual(snap['status'], 'offline')
+        self.assertIn('认证失败', snap['hint'])
+        self.assertAlmostEqual(host.nextAt, now + c.RECONNECT_MAX, places=1)
+        self.assertEqual(self.logins(logins), 1)
+
+    def test_settings_change_keeps_the_connection(self):
+        args = types.SimpleNamespace(no_ssh=False)
+        conf = lambda *hosts: {'remote': {'enabled': True, 'hosts': list(hosts)}}
+        a = {'id': '1.17', 'alias': 'gpu-box', 'label': '1.17'}
+        b = {'id': 'build', 'alias': 'build-box', 'label': 'build'}
+        with patch.object(c.RemoteHost, 'start', lambda self: self):
+            first = c.make_hosts(conf(a, b))
+            second = c._rebuild_hosts(first, conf(dict(a, label='主力机')), args)
+        self.assertIs(second[0], first[0])                 # same object, same open connection
+        self.assertEqual(second[0].label, '主力机')
+        self.assertFalse(first[0].stop.is_set())           # still polling (it used to be stopped here)
+        self.assertTrue(first[1].stop.is_set())            # the removed server is closed
+
+    def test_serve_answers_each_poll_until_stdin_ends(self):
+        import io
+        out = io.StringIO()
+        with patch.object(probe, 'collect', side_effect=lambda host, window, max_items: {'host': host, 'items': []}):
+            self.assertEqual(probe.serve('1.17', 60, 5, stdin=io.BytesIO(b'poll\nnoise\npoll\n'), stdout=out), 0)
+        self.assertEqual([json.loads(line)['host'] for line in out.getvalue().splitlines()], ['1.17', '1.17'])
 
 
 if __name__ == '__main__':

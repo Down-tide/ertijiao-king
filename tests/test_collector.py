@@ -940,6 +940,69 @@ class CollectorChecks(unittest.TestCase):
         self.assertEqual((d[0]['state'], d[0]['prompt']), ('success', '继续工作'))
         self.assertEqual(reader.collect(self.now+2, True)[1], d)
 
+    def test_goal_marked_complete_by_tool_is_done_not_waiting(self):
+        """真实现场（本机 10-27 那个 goal 会话）：Codex 调 update_goal 标完成，rollout 里没有
+        thread_goal_updated，目标库里也没有这条了。以前面板一直显示「等待 Codex 继续执行目标」，
+        半小时后变成待确认。"""
+        path = self.base/'rollout.jsonl'
+        created = int(self.now - 600)
+        goal = {'threadId': 'thread', 'objective': '修好图片预览', 'status': 'active',
+                'createdAt': created, 'updatedAt': created}
+        def event(kind, ago, **args):
+            return {'type':'event_msg','timestamp':self.now-ago,'payload':dict(type=kind, **args)}
+        def item(ago, **payload):
+            return {'type':'response_item','timestamp':self.now-ago,'payload':payload}
+        rows = [
+            {'type':'session_meta','payload':{'id':'thread'}},
+            event('thread_goal_updated', 600, threadId='thread', goal=goal),
+            event('task_started', 599, turn_id='g1', started_at=self.now-599, turn_attribution={'turn_trigger':'goal'}),
+            item(598, type='message', role='user', content=[{'type':'input_text',
+                 'text':'<codex_internal_context source="goal"><objective>修好图片预览</objective></codex_internal_context>'}],
+                 internal_chat_message_metadata_passthrough={'turn_id':'g1'}),
+            item(300, type='custom_tool_call', call_id='c1', name='exec',
+                 input='const r = await tools.update_goal({status:"complete"}); text(r)\n'),
+        ]
+        self.write(path, rows)
+        reader = c.Reader('chatgpt', self.base, 'rollout.jsonl', c.parse_codex)
+        done = dict(goal, status='complete', updatedAt=int(self.now - 299))
+        rows.append(item(299, type='custom_tool_call_output', call_id='c1', output=[
+            {'type':'input_text','text':'Script completed\nWall time 0.0 seconds\nOutput:\n'},
+            {'type':'input_text','text':json.dumps({'goal': done, 'remainingTokens': None,
+                                                    'completionBudgetReport': 'Goal achieved.'})}]))
+        self.write(path, rows)
+        r, d, p, _ = reader.collect(self.now, True)
+        # 标了完成但这一轮还没写完总结：仍在跑，不提前报完成。
+        self.assertEqual((len(r), len(d), len(p)), (1, 0, 0))
+        rows.append(event('task_complete', 200, turn_id='g1', completed_at=self.now-200,
+                          last_agent_message='已修复并验证'))
+        self.write(path, rows)
+        for now in (self.now, self.now + c.STALE + 60):
+            r, d, p, _ = reader.collect(now, True)
+            self.assertEqual((len(r), len(d), len(p)), (0, 1, 0))
+            self.assertEqual((d[0]['prompt'], d[0]['detail']), ('修好图片预览', '已修复并验证'))
+
+    def test_goal_tool_output_from_other_commands_is_ignored(self):
+        """只认 goal 工具自己的返回；别的命令打印出来的 JSON（比如测试数据）不算。"""
+        path = self.base/'rollout.jsonl'
+        fake = json.dumps({'goal': {'threadId': 'thread', 'objective': 'x', 'status': 'complete',
+                                    'createdAt': int(self.now-600)}})
+        def event(kind, ago, **args):
+            return {'type':'event_msg','timestamp':self.now-ago,'payload':dict(type=kind, **args)}
+        self.write(path, [
+            {'type':'session_meta','payload':{'id':'thread'}},
+            event('thread_goal_updated', 600, threadId='thread',
+                  goal={'objective': '持续修复', 'status': 'active', 'createdAt': int(self.now-600)}),
+            event('task_started', 599, turn_id='g1', started_at=self.now-599, turn_attribution={'turn_trigger':'goal'}),
+            {'type':'response_item','timestamp':self.now-300,'payload':{'type':'custom_tool_call','call_id':'c1',
+             'name':'exec','input':'const r = await tools.exec_command({cmd:"cat fixture.json"})'}},
+            {'type':'response_item','timestamp':self.now-299,'payload':{'type':'custom_tool_call_output',
+             'call_id':'c1','output':[{'type':'input_text','text':fake}]}},
+            event('task_complete', 200, turn_id='g1', completed_at=self.now-200),
+        ])
+        r, d, p, _ = c.Reader('chatgpt', self.base, 'rollout.jsonl', c.parse_codex).collect(self.now, True)
+        self.assertEqual((len(r), len(d), len(p)), (1, 0, 0))
+        self.assertEqual(r[0]['detail'], '等待 Codex 继续执行目标')
+
     def test_codex_error_dict_shows_message_and_resumed_turn_is_marked(self):
         path=self.base/'rollout.jsonl'
         def event(kind, **args):return {'type':'event_msg','timestamp':self.now-2,'payload':dict(type=kind,**args)}
