@@ -91,7 +91,7 @@ final class PanelWebView: WKWebView {
 /// 也可以在菜单「衣服」里固定一套。
 /// 每套是 Resources/assets/outfits/<名字>/pet-*.png；缺了就退回 assets/ 下那套（月下青竹）。
 enum Outfits {
-    static let order = ["月下青竹", "琥珀节拍", "白衫小调", "玫瑰暗夜", "雾中蝶影", "松间素影", "雪夜归途", "银杏街角", "星光夜曲"]
+    static let order = ["月下青竹", "琥珀节拍", "白衫小调", "玫瑰暗夜", "雾中蝶影", "松间素影", "雪夜归途", "绛红旧巷", "星光夜曲"]
     static let fallback = "月下青竹"
 
     /// 今天穿哪套：从 2026-01-01 起按本地日期数天数；每 n 天一个回合，回合内按该回合打乱后的顺序穿。
