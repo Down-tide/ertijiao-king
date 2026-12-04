@@ -600,6 +600,19 @@ class CollectorChecks(unittest.TestCase):
             {'type':'result','user_message_uuid':'u1','subtype':'success','timestamp':self.now}])
         self.assertEqual(c.parse_claude(path)['turns']['u1']['prompt'],'请整理文件')
 
+    def test_claude_goal_command_condition_is_the_prompt(self):
+        """/goal 存成斜杠命令的包装，去掉包装后是空的；和服务器那侧一样取目标当提问。"""
+        path=self.base/'audit.jsonl'
+        command='<command-message>goal</command-message>\n<command-name>/goal</command-name>\n<command-args>把周报整理完</command-args>'
+        self.write(path,[{'type':'user','uuid':'u1','message':{'content':command},'timestamp':self.now-3},
+            {'type':'user','uuid':'m1','isMeta':True,'timestamp':self.now-3,
+             'message':{'content':'A session-scoped Stop hook is now active with condition: "把周报整理完".'}},
+            {'type':'command_lifecycle','command_uuid':'u1','state':'started','timestamp':self.now-2},
+            {'type':'result','user_message_uuid':'u1','subtype':'success','timestamp':self.now}])
+        self.assertEqual(c.parse_claude(path)['turns']['u1']['prompt'],'把周报整理完')
+        self.assertEqual(c.claude_prompt({'type':'user','message':{'content':'Stop hook feedback:\n还差一节'}}),'')
+        self.assertEqual(c.prompt_preview('Goal set: 把周报整理完'),'把周报整理完')
+
     def test_logs_rotate_during_continuous_run_and_repeated_errors_are_throttled(self):
         c.configure_logging(self.base)
         def cleanup():

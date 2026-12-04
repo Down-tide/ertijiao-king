@@ -857,6 +857,134 @@ class ProbeChecks(unittest.TestCase):
         item = self.collect()['items'][0]
         self.assertEqual((item['state'], item['prompt']), ('success', '主线问题'))
 
+    # ---- Claude Code /goal ----------------------------------------------
+
+    def goal_status(self, ago, condition, sid='s-1', **fields):
+        att = dict(type='goal_status', met=False, condition=condition)
+        att.update(fields)
+        return {'type': 'attachment', 'isSidechain': False, 'sessionId': sid,
+                'timestamp': self.iso(ago), 'attachment': att}
+
+    def goal_set(self, condition, ago, sid='s-1'):
+        """Claude Code 2.1.304 打 `/goal 目标` 后写的几行（格式取自它自己的代码）。"""
+        return [self.user('<command-message>goal</command-message>\n<command-name>/goal</command-name>\n'
+                          '<command-args>%s</command-args>' % condition, ago, sid),
+                self.user('<local-command-stdout>Goal set: %s</local-command-stdout>' % condition, ago, sid),
+                dict(self.user('A session-scoped Stop hook is now active with condition: "%s". Briefly '
+                               'acknowledge the goal, then immediately start working toward it.' % condition, ago, sid),
+                     isMeta=True),
+                self.goal_status(ago, condition, sid, sentinel=True)]
+
+    def goal_unmet(self, condition, ago, reason='还有 2 个测试没过'):
+        """一轮结束后的检查没过：goal_status + 给模型的反馈（这里故意不带 isMeta，验证兜底）。"""
+        return [self.goal_status(ago, condition, reason=reason),
+                self.user('Stop hook feedback:\n%s' % reason, ago)]
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_goal_condition_is_the_question(self, _alive):
+        """真实现场：服务器上 Claude 用 /goal 设了目标，面板提问是空的。
+
+        /goal 那一行是斜杠命令的包装，WRAPPER_BLOCK 把三个标签整个去掉了。
+        """
+        goal = '把 auth 目录下的单元测试全部修到通过'
+        rows = self.goal_set(goal, 300) + self.message_rows('m1', 290, 'tool_use', '先跑一遍测试。', 'TOOL')
+        self.claude_session('s-1', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt']), ('running', goal))
+        self.assertAlmostEqual(item['start'], self.now - 300, delta=1)
+        self.assertNotIn('followups', item)         # 回显、说明、goal_status 都不是追加的提问
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_goal_rounds_are_one_task_until_met(self, _alive):
+        goal = '修好登录并让测试通过'
+        first = self.goal_set(goal, 600) + self.message_rows('m1', 550, 'tool_use', '在改。', 'TOOL') + \
+            self.message_rows('m2', 500, 'end_turn', '第一轮改完了。')
+        # 一轮刚结束、检查还没出结果：Claude Code 正在检查目标，不能报“完成”。
+        self.claude_session('s-1', first, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail'], item['prompt']), ('running', '正在检查目标是否达成', goal))
+        # 没过：接着做下一轮，还是同一个任务、同一个提问。
+        rows = first + self.goal_unmet(goal, 495)
+        self.claude_session('s-1', rows, status='busy')
+        self.assertEqual(self.collect()['items'][0]['state'], 'running')
+        rows += self.message_rows('m3', 400, 'tool_use', '接着修第二个测试。', 'TOOL')
+        self.claude_session('s-1', rows, status='busy')
+        items = self.collect()['items']
+        self.assertEqual([(i['state'], i['prompt']) for i in items], [('running', goal)])
+        self.assertNotIn('followups', items[0])
+        self.assertAlmostEqual(items[0]['start'], self.now - 600, delta=1)
+        # 达成：完成，回复取最后一轮的。
+        rows += self.message_rows('m4', 300, 'end_turn', '全部测试通过。') + \
+            [self.goal_status(295, goal, met=True, reason='测试全部通过', iterations=2)]
+        self.claude_session('s-1', rows, status='busy')       # 注册表滞后也以达成为准
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail'], item['prompt']), ('success', '全部测试通过。', goal))
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_goal_round_end_without_live_registry_is_still_done(self, _alive):
+        """只有注册表说还在忙才算“检查中”；读不到注册表时照旧按完成显示，不会一直挂着运行中。"""
+        goal = '整理实验结果'
+        rows = self.goal_set(goal, 300) + self.message_rows('m1', 200, 'end_turn', '整理好了。')
+        self.claude_session('s-1', rows, status='idle')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail'], item['prompt']), ('success', '整理好了。', goal))
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_goal_that_cannot_be_met_is_an_error(self, _alive):
+        goal = '让 print(1+1) 输出 3'
+        rows = self.goal_set(goal, 300) + self.message_rows('m1', 200, 'end_turn', '这做不到。') + \
+            [self.goal_status(195, goal, failed=True, reason='不改解释器就不可能输出 3', iterations=1)]
+        self.claude_session('s-1', rows, status='idle')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt']), ('error', goal))
+        self.assertEqual(item['detail'], '目标无法达成：不改解释器就不可能输出 3')
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_paused_goal_needs_a_look(self, _alive):
+        goal = '把覆盖率提到 90%'
+        paused = {'type': 'system', 'subtype': 'informational', 'isSidechain': False, 'sessionId': 's-1',
+                  'timestamp': self.iso(190), 'level': 'warning',
+                  'content': 'Goal paused · goal checks kept finding it unmet this turn · send a message to continue'}
+        rows = self.goal_set(goal, 300) + self.message_rows('m1', 200, 'end_turn', '还差一点。') + [paused]
+        self.claude_session('s-1', rows, status='idle')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail'], item['prompt']), ('unknown', '目标已暂停，请到服务器上查看', goal))
+        # 你又发了话：目标接着做，这是新的一轮提问。
+        rows += [self.user('继续，先补 utils 的测试', 50)] + self.goal_set(goal, 50)[3:]
+        self.claude_session('s-1', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt']), ('running', '继续，先补 utils 的测试'))
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_goal_clear_and_status_are_not_questions(self, _alive):
+        command = lambda args: self.user('<command-message>goal</command-message>\n<command-name>/goal</command-name>'
+                                         + ('\n<command-args>%s</command-args>' % args if args else ''), 10)
+        for args in ('', 'clear', 'STOP'):
+            self.claude_session('s-1', [command(args),
+                                        self.user('<local-command-stdout>No goal set</local-command-stdout>', 10)],
+                                status='idle')
+            self.assertEqual(self.collect()['items'], [], args)
+        self.assertEqual(probe.claude_goal_condition('<command-name>/model</command-name>'
+                                                     '<command-args>opus</command-args>'), '')
+        # Claude 忙的时候打 /goal：排进队列的是 Claude Code 自己的回显。
+        self.assertEqual(probe.prompt_preview('Goal set: 修好登录'), '修好登录')
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_long_goal_is_named_even_when_its_row_is_out_of_the_tail(self, _alive):
+        """跑了很多轮的目标：/goal 那一行早已在 4MB 尾部窗口之外，之后也没有你的提问。
+
+        每轮的 goal_status 都带着目标，窗口在那里就够了，这一轮仍按目标显示。
+        """
+        goal = '把整个数据集重新标注一遍'
+        pad = [self.assistant('工具循环 ' + 'x' * 400, 3000) for _ in range(12000)]
+        rows = self.goal_set(goal, 7200) + pad + self.message_rows('m1', 2000, 'end_turn', '这一批标完了。') + \
+            self.goal_unmet(goal, 1990, '还剩 3 批') + self.message_rows('m2', 100, 'tool_use', '标下一批。', 'TOOL')
+        self.claude_session('s-1', rows, status='busy')
+        path = next((self.home/'.claude/projects').rglob('*.jsonl'))
+        self.assertGreater(path.stat().st_size, probe.TAIL_BUDGET)
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt']), ('running', goal))
+
 
 class RemoteCollectorChecks(unittest.TestCase):
     """collector 的 SSH 层：排队、失败退避、状态合并，全部用假 runner。"""

@@ -41,9 +41,14 @@ NO_RESPONSE = 'No response requested.'      # Claude Code 被停止后自己写�
 CLAUDE_RUNNING = ('busy', 'working', 'running', 'compacting', 'starting')
 CLAUDE_WAITING = ('permission', 'waiting', 'blocked')
 USER_NOISE_PREFIXES = ('<', '# AGENTS.md', '# CLAUDE.md', 'Caveat:', 'This session is being continued',
-                       'Base directory for this skill', 'Continue from where you left off')
+                       'Base directory for this skill', 'Continue from where you left off',
+                       # Claude Code 的 /goal 自己写给模型的话（设目标后的说明、每轮检查没过的反馈）。
+                       # 现在都带 isMeta，这里再兜一层，免得哪个版本不带时被当成你的提问。
+                       'A session-scoped Stop hook is now active', 'Stop hook feedback',
+                       'Stop hook blocking error')
 # Rows Claude Code writes by itself (compaction summary, skill/command expansion): not your prompts.
 CLAUDE_NOISE_FLAGS = ('isMeta', 'isCompactSummary', 'isVisibleInTranscriptOnly', 'isSynthetic')
+CLAUDE_GOAL_ECHO = 'Goal set: '
 
 
 def one_line(text, limit=80):
@@ -62,6 +67,9 @@ def prompt_preview(text, limit=PROMPT_LIMIT):
         return ''
     if text.startswith('/goal'):
         text = text[5:].strip()
+    elif text.startswith(CLAUDE_GOAL_ECHO):
+        # Claude 忙的时候打 /goal：Claude Code 把自己的回显「Goal set: 目标」排进队列当下一条提问。
+        text = text[len(CLAUDE_GOAL_ECHO):].strip()
     text = re.sub(r'\\([*_`#>\[\]()~-])', r'\1', text)
     text = LONG_PATH.sub(r'…/\1', text)
     return one_line(text, limit)
@@ -239,6 +247,14 @@ def _OPENS_TURN(row):
       panel with no question at all for exactly that exchange.
     - Stop markers. `[Request interrupted by user]` closes an exchange; the
       question it belonged to is written before it.
+
+    These do count, although `prompt_preview` alone would drop them:
+
+    - Claude's `/goal <condition>` row. It is a slash-command wrapper, which
+      `prompt_preview` strips to nothing.
+    - Claude's `goal_status` records of a goal that is still on. A goal can run
+      for hours with no prompt of yours; each round carries the condition, so
+      the window can stop there instead of widening through the whole file.
     """
     typ = row.get('type')
     if typ == 'session_meta':
@@ -246,7 +262,8 @@ def _OPENS_TURN(row):
     if typ == 'event_msg':
         return (row.get('payload') or {}).get('type') == 'task_started'
     if typ == 'attachment':
-        return bool(queued_prompt(row))     # a message you typed while Claude was working
+        # A message you typed while Claude was working, or a round of a /goal.
+        return bool(queued_prompt(row)) or claude_goal_on(row)
     if typ == 'user':
         content = (row.get('message') or {}).get('content')
         if isinstance(content, list) and any(
@@ -254,7 +271,8 @@ def _OPENS_TURN(row):
             return False        # tool output, not a question
         if any(row.get(flag) for flag in CLAUDE_NOISE_FLAGS):
             return False        # compaction summary, skill / command expansion
-        return bool(prompt_preview(text_content(content)))
+        text = text_content(content)
+        return bool(claude_goal_condition(text) or prompt_preview(text))
     return False
 
 
@@ -680,6 +698,59 @@ def queued_prompt(row):
     return prompt_preview(text_content(att.get('prompt')))
 
 
+# Claude Code 的 /goal（2.1.139 起）：你打 `/goal 目标`，转写里记成一条斜杠命令的 user 行
+#   <command-message>goal</command-message> <command-name>/goal</command-name> <command-args>目标</command-args>
+# WRAPPER_BLOCK 会把三个标签整个去掉，以前提问因此是空的。紧跟着的「Goal set: 目标」回显、
+# 「A session-scoped Stop hook is now active…」说明（isMeta）都不是你说的话。之后每轮结束，
+# Claude Code 让一个小模型检查目标，结果记成 goal_status 附件：
+#   {met: false, sentinel: true, condition}   目标在（设目标时、目标在时的每一轮开头都会写）
+#   {met: false, condition, reason}           检查没过，接着做下一轮
+#   {met: true, condition, reason, …}         达成；{met: true, sentinel: true} 是被清除
+#   {met: false, failed: true, reason, …}     检查认定做不到，目标结束
+# 停下等你时另写一条 system 行「Goal paused · 原因 · send a message to continue」。
+CLAUDE_GOAL_COMMAND = re.compile(r'<command-name>\s*/?goal\s*</command-name>')
+CLAUDE_COMMAND_ARGS = re.compile(r'<command-args>(.*?)</command-args>', re.S)
+CLAUDE_GOAL_OFF = ('clear', 'stop', 'off', 'reset', 'none', 'cancel')   # `/goal clear` 等：清除，不是新目标
+CLAUDE_GOAL_PAUSED = 'Goal paused'
+
+
+def claude_goal_condition(text):
+    """The condition you set with `/goal <condition>` in Claude Code, or ''.
+
+    collector.py reads the same command rows from Claude desktop; it imports this
+    and applies its own preview."""
+    text = str(text or '')
+    if not CLAUDE_GOAL_COMMAND.search(text):
+        return ''
+    found = CLAUDE_COMMAND_ARGS.search(text)
+    condition = found.group(1).strip() if found else ''
+    return '' if condition.lower() in CLAUDE_GOAL_OFF else condition
+
+
+def claude_goal_on(row):
+    """A goal_status record saying a goal is still on (set, or a check not met yet)."""
+    att = row.get('attachment') if isinstance(row.get('attachment'), dict) else {}
+    return (att.get('type') == 'goal_status' and not att.get('met') and not att.get('failed')
+            and isinstance(att.get('condition'), str) and bool(att['condition'].strip()))
+
+
+def claude_goal_record(goal, row, ts):
+    """Apply one goal_status attachment to `goal`; False if the row is not one."""
+    att = row.get('attachment') if isinstance(row.get('attachment'), dict) else {}
+    if att.get('type') != 'goal_status':
+        return False
+    if claude_goal_on(row):
+        condition = att['condition'].strip()
+        goal.update(on=True, paused=False, at=ts, failed='', failed_at=0,
+                    prompt=prompt_preview(condition) or one_line(condition, PROMPT_LIMIT))
+    elif att.get('failed'):
+        goal.update(on=False, paused=False, failed_at=ts,
+                    failed=one_line(att.get('reason'), PROMPT_LIMIT) or '检查认定目标做不到')
+    elif att.get('met'):
+        goal.update(on=False, paused=False)         # achieved, or cleared with /goal clear
+    return True
+
+
 QUESTION_TOOLS = {'AskUserQuestion': '等你回答', 'ExitPlanMode': '等你确认计划',
                   # Codex: request_user_input blocks until answered; the _async one returns at
                   # once and stays open until your reply message arrives.
@@ -795,12 +866,18 @@ def claude_tail(rows):
     If Claude works on after an exchange ended without a new prompt (retrying
     after an API error), the exchange is running again; its result is the one
     of the message that ended it last, reply text included.
+
+    A `/goal` is one exchange named by its condition: each round ends with
+    end_turn, Claude Code checks the goal and, if it is not met, the next round
+    carries on without a prompt, like the retry above. `goal_state` tells the
+    caller what the goal says about the shown exchange once it has ended.
     """
     last_prompt = last_row = interrupt = 0
     current = None                          # exchange in flight: {'prompt', 'start', 'followups', ...}
     done = None                             # last finished exchange
     ended_by = ''                           # id of the message that finished `done`
     questions = {}                          # tool_use id -> (detail, ts): asked you, not answered yet
+    goal = {'on': False, 'paused': False, 'prompt': '', 'at': 0, 'paused_at': 0, 'failed': '', 'failed_at': 0}
 
     def new_exchange(start, carry=None):
         # Each exchange keeps its own result, so a new one never shows the
@@ -818,7 +895,15 @@ def claude_tail(rows):
         if row.get('isSidechain') or row.get('parent_tool_use_id'):
             continue
         ts = stamp(row.get('timestamp'))
+        if typ == 'system':
+            text = row.get('content')
+            if goal['on'] and isinstance(text, str) and text.startswith(CLAUDE_GOAL_PAUSED):
+                goal.update(paused=True, paused_at=ts)      # stopped until you send a message
+            continue
         if typ == 'attachment':
+            if claude_goal_record(goal, row, ts):
+                last_row = max(last_row, ts)
+                continue
             value = queued_prompt(row)
             if value:
                 last_row = max(last_row, ts)
@@ -858,9 +943,16 @@ def claude_tail(rows):
                 continue
             if any(row.get(flag) for flag in CLAUDE_NOISE_FLAGS):
                 continue                    # written by Claude Code itself, not by you
-            value = prompt_preview(text)
+            condition = claude_goal_condition(text)
+            if condition:
+                # `/goal 目标`: the condition is the question, and it starts the goal.
+                value = prompt_preview(condition) or one_line(condition, PROMPT_LIMIT)
+                goal.update(on=True, paused=False, prompt=value, at=ts, failed='', failed_at=0)
+            else:
+                value = prompt_preview(text)
             if value:
                 last_prompt = max(last_prompt, ts)
+                goal['paused'] = False      # a paused goal goes on once you write again
                 if current is None:
                     current = new_exchange(ts)
                 keep_first_prompt(current, value)   # later prompts become follow-ups
@@ -901,6 +993,12 @@ def claude_tail(rows):
                     # error or refusal, or a background task reporting back. It is
                     # the same task running again; the old error is over.
                     current = target = new_exchange(done['start'], done)
+            if target is None and done is None and goal['on'] and goal['prompt']:
+                # A goal that has run for so long that its /goal row is outside the
+                # tail we read: the round is still that goal, named by its condition.
+                current = target = new_exchange(goal['at'])
+                keep_first_prompt(current, goal['prompt'])
+                last_prompt = max(last_prompt, goal['at'])
             if target is None:
                 continue
             if reply:
@@ -913,6 +1011,18 @@ def claude_tail(rows):
                 if target is current:
                     done, current, ended_by = current, None, msg_id
     shown = current or done or {}
+    # What the goal says about a finished exchange. While a round has just ended
+    # and the goal is still on, Claude Code is checking it and will start the
+    # next round: that is not a completed task.
+    goal_state = goal_reason = ''
+    goal_at = 0
+    if current is None and done is not None and not done.get('user_interrupted'):
+        if goal['failed'] and goal['failed_at'] >= done['end']:
+            goal_state, goal_reason, goal_at = 'failed', goal['failed'], goal['failed_at']
+        elif goal['on'] and goal['paused'] and goal['paused_at'] >= done['end']:
+            goal_state, goal_at = 'paused', goal['paused_at']
+        elif goal['on'] and not goal['paused']:
+            goal_state = 'check'
     return {'prompt': shown.get('prompt', ''), 'start': shown.get('start', 0),
             'followups': shown.get('followups', []), 'followup_count': shown.get('followup_count', 0),
             'prompt_at': last_prompt, 'reply': shown.get('reply', ''),
@@ -922,6 +1032,7 @@ def claude_tail(rows):
             'interrupt': interrupt, 'failure': shown.get('failure', 0),
             'user_interrupted': shown.get('user_interrupted', False),
             'last': max(last_prompt, last_row),
+            'goal_state': goal_state, 'goal_reason': goal_reason, 'goal_at': goal_at,
             'question': max(questions.values(), key=lambda q: q[1]) if questions else None}
 
 
@@ -1022,8 +1133,19 @@ def collect_claude(home, now, window, host):
         # row over stale registry state or an older unanswered question. The
         # registry can lag behind both an API error and the user's follow-up.
         terminal = bool(tail.get('end') and tail['end'] >= tail['prompt_at'])
+        goal_state = tail.get('goal_state')
         if terminal and tail.get('failure') and tail['failure'] >= tail['end']:
             state, detail, end = 'error', tail['reply'] or '推理被中断（模型拒绝或超出长度）', tail['failure']
+        elif terminal and goal_state == 'failed':
+            state, detail, end = 'error', '目标无法达成：' + tail['goal_reason'], tail['goal_at']
+        elif terminal and goal_state == 'paused':
+            # Claude Code stopped the goal (API error, usage limit, unmet round after round)
+            # and waits for a message from you; the goal is not done.
+            state, detail, end = 'unknown', '目标已暂停，请到服务器上查看', tail['goal_at']
+        elif terminal and goal_state == 'check' and rec and rec['status'] in CLAUDE_RUNNING:
+            # A /goal round ended and Claude Code is checking the goal (a model call) before
+            # the next round. Only the live registry can tell this apart from the end.
+            state, detail, end = 'running', '正在检查目标是否达成', 0
         elif terminal:
             state, detail, end = 'success', tail['reply'] or '已完成', tail['end']
         elif tail['question'] and rec and rec['status'] != 'gone':

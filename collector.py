@@ -23,7 +23,7 @@ import time
 from datetime import datetime, timezone
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ssh_remote import codex_goal_turns, read_codex_goals, record_goal_tool, record_goal_update
+from ssh_remote import claude_goal_condition, codex_goal_turns, read_codex_goals, record_goal_tool, record_goal_update
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'vendor'))
 try:
@@ -157,6 +157,9 @@ def prompt_preview(text):
         return ''
     if text.startswith('/goal'):
         text = text[5:].strip()
+    elif text.startswith('Goal set: '):
+        # Claude 忙的时候打 /goal：Claude Code 把自己的回显「Goal set: 目标」排进队列当下一条提问。
+        text = text[len('Goal set: '):].strip()
     text = re.sub(r'\\([*_`#>\[\]()~-])', r'\1', text)        # escaped markdown from pasted text
     text = LONG_PATH.sub(r'…/\1', text)                      # keep the file name, drop the long folder path
     return one_line(text, 120)
@@ -501,7 +504,10 @@ INTERRUPT_MARKERS = ('[Request interrupted by user', '[Request cancelled by user
 # Messages Claude writes into the conversation by itself, not something you typed:
 # the summary after the context is compacted, skill / command expansions, command output.
 CLAUDE_NOISE_PREFIXES = ('<', 'This session is being continued', 'Caveat:', '# CLAUDE.md', '# AGENTS.md',
-                         'Base directory for this skill', 'Continue from where you left off')
+                         'Base directory for this skill', 'Continue from where you left off',
+                         # What /goal writes to the model by itself (same list as ssh_remote.py).
+                         'A session-scoped Stop hook is now active', 'Stop hook feedback',
+                         'Stop hook blocking error')
 CLAUDE_NOISE_FLAGS = ('isMeta', 'isCompactSummary', 'isVisibleInTranscriptOnly', 'isSynthetic')
 
 
@@ -509,7 +515,13 @@ def claude_prompt(row):
     """What you typed in this user row, or '' when Claude itself wrote it."""
     if any(row.get(flag) for flag in CLAUDE_NOISE_FLAGS):
         return ''
-    raw = WRAPPER_BLOCK.sub(' ', text_content((row.get('message') or {}).get('content'))).strip()
+    text = text_content((row.get('message') or {}).get('content'))
+    # `/goal 目标` is stored as a slash-command wrapper, which the strip below
+    # would empty; the condition is the question (ssh_remote.py reads it the same way).
+    condition = claude_goal_condition(text)
+    if condition:
+        return prompt_preview(condition) or one_line(condition, 120)
+    raw = WRAPPER_BLOCK.sub(' ', text).strip()
     if raw.startswith(CLAUDE_NOISE_PREFIXES):
         return ''
     return prompt_preview(raw)
