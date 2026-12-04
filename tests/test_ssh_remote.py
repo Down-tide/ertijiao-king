@@ -866,14 +866,14 @@ class ProbeChecks(unittest.TestCase):
                 'timestamp': self.iso(ago), 'attachment': att}
 
     def goal_set(self, condition, ago, sid='s-1'):
-        """Claude Code 2.1.304 打 `/goal 目标` 后写的几行（格式取自它自己的代码）。"""
-        return [self.user('<command-message>goal</command-message>\n<command-name>/goal</command-name>\n'
+        """打 `/goal 目标` 后写的几行，顺序照 17 上的真实记录（2.1.335）：goal_status 在命令行之前。"""
+        return [self.goal_status(ago, condition, sid, sentinel=True),
+                self.user('<command-name>/goal</command-name>\n<command-message>goal</command-message>\n'
                           '<command-args>%s</command-args>' % condition, ago, sid),
                 self.user('<local-command-stdout>Goal set: %s</local-command-stdout>' % condition, ago, sid),
                 dict(self.user('A session-scoped Stop hook is now active with condition: "%s". Briefly '
                                'acknowledge the goal, then immediately start working toward it.' % condition, ago, sid),
-                     isMeta=True),
-                self.goal_status(ago, condition, sid, sentinel=True)]
+                     isMeta=True)]
 
     def goal_unmet(self, condition, ago, reason='还有 2 个测试没过'):
         """一轮结束后的检查没过：goal_status + 给模型的反馈（这里故意不带 isMeta，验证兜底）。"""
@@ -902,7 +902,7 @@ class ProbeChecks(unittest.TestCase):
         # 一轮刚结束、检查还没出结果：Claude Code 正在检查目标，不能报“完成”。
         self.claude_session('s-1', first, status='busy')
         item = self.collect()['items'][0]
-        self.assertEqual((item['state'], item['detail'], item['prompt']), ('running', '正在检查目标是否达成', goal))
+        self.assertEqual((item['state'], item['detail'], item['prompt']), ('running', '本轮已结束，等待检查目标是否达成', goal))
         # 没过：接着做下一轮，还是同一个任务、同一个提问。
         rows = first + self.goal_unmet(goal, 495)
         self.claude_session('s-1', rows, status='busy')
@@ -950,10 +950,35 @@ class ProbeChecks(unittest.TestCase):
         item = self.collect()['items'][0]
         self.assertEqual((item['state'], item['detail'], item['prompt']), ('unknown', '目标已暂停，请到服务器上查看', goal))
         # 你又发了话：目标接着做，这是新的一轮提问。
-        rows += [self.user('继续，先补 utils 的测试', 50)] + self.goal_set(goal, 50)[3:]
+        rows += [self.goal_status(50, goal, sentinel=True), self.user('继续，先补 utils 的测试', 50)]
         self.claude_session('s-1', rows, status='busy')
         item = self.collect()['items'][0]
         self.assertEqual((item['state'], item['prompt']), ('running', '继续，先补 utils 的测试'))
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_new_goal_record_is_not_about_the_previous_task(self, _alive):
+        """goal_status 比 /goal 那一行早写一点：只读到它时，上一个已经完成的任务不能变成“等待检查”。"""
+        rows = [self.user('看下日志', 600), self.assistant('日志正常', 500, stop='end_turn'),
+                self.goal_status(10, '把告警都修掉', sentinel=True)]
+        self.claude_session('s-1', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail'], item['prompt']), ('success', '日志正常', '看下日志'))
+
+    @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
+    def test_claude_older_goal_verdict_does_not_end_the_newer_goal(self, _alive):
+        """17 上的真实顺序：目标 A 还在时又设了目标 B，两小时后 A 先判达成，Claude 接着做 B。"""
+        a, b = '用 2 步和 8 步跑一遍全量对比', '再补一个 16 步推理的结果'
+        rows = self.goal_set(a, 7000) + self.message_rows('m1', 6000, 'end_turn', '后台推理在跑。') + \
+            self.goal_set(b, 5000) + self.message_rows('m2', 4000, 'end_turn', '对比跑完了。') + \
+            [self.goal_status(3990, a, met=True, reason='对比已完成', iterations=2)]
+        self.claude_session('s-1', rows, status='busy')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['prompt']), ('running', b))      # B 还没检查
+        rows += self.message_rows('m3', 100, 'end_turn', '16 步也跑完了。') + \
+            [self.goal_status(90, b, met=True, reason='16 步已完成', iterations=1)]
+        self.claude_session('s-1', rows, status='idle')
+        item = self.collect()['items'][0]
+        self.assertEqual((item['state'], item['detail'], item['prompt']), ('success', '16 步也跑完了。', b))
 
     @unittest.mock.patch.object(probe, 'pid_alive', return_value=True)
     def test_claude_goal_clear_and_status_are_not_questions(self, _alive):
